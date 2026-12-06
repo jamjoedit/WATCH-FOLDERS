@@ -12,6 +12,7 @@ Watches folders for new files and copies each one to several destinations. Set u
 - **Remembers what it copied** to each drive, so quitting and reopening doesn't copy everything again, and files added while it was closed are picked up.
 - **Resync** (while running) copies anything in the watch folder that is missing from the destinations, e.g. after adding a new destination.
 - **Include subfolders** keeps the folder structure at each destination. **Only these file types** limits it to extensions like `mov, mxf, wav`.
+- **Progress**: while a workflow copies, the top of the Activity panel shows the percentage done, time left, an estimated finish time, the amount copied, the speed and the current file. With **Verify** on, checking the copies counts as part of the work, so it doesn't sit at 100% while checksums run.
 - Closing the window keeps it running; click the Dock icon to bring it back. Activity is also written to `~/Library/Logs/Watch Folders/activity.log`.
 
 ## Menu bar

@@ -184,12 +184,14 @@ enum Scanner {
 // MARK: - Copying
 
 enum Checksum {
-    static func md5(_ url: URL) throws -> String {
+    /// `progress` is told how many more bytes have been read, after each chunk.
+    static func md5(_ url: URL, progress: ((Int64) -> Void)? = nil) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = Insecure.MD5()
         while let chunk = try handle.read(upToCount: 8 << 20), !chunk.isEmpty {
             hasher.update(data: chunk)
+            progress?(Int64(chunk.count))
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
@@ -205,13 +207,12 @@ enum FileCopier {
     /// it into place, so a half-copied file never appears under its real name.
     /// With `replace`, an existing `dst` is swapped out only after the new copy has checked out.
     static func copy(_ src: URL, to dst: URL, replace: Bool, verify: Bool,
-                     sourceHash: () throws -> String) throws {
+                     sourceHash: () throws -> String, hashProgress: ((Int64) -> Void)? = nil) throws {
         let fm = FileManager.default
         let srcSize = try fileSize(src)
         try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-        let tmp = dst.deletingLastPathComponent()
-            .appendingPathComponent(".\(dst.lastPathComponent).watchfolders-partial")
+        let tmp = tempURL(for: dst)
         try? fm.removeItem(at: tmp)
         try fm.copyItem(at: src, to: tmp)
 
@@ -219,7 +220,7 @@ enum FileCopier {
             if try fileSize(tmp) != srcSize { throw CopyError(message: "size mismatch after copy") }
             if verify {
                 let expected = try sourceHash()
-                let actual = try Checksum.md5(tmp)
+                let actual = try Checksum.md5(tmp, progress: hashProgress)
                 if expected != actual {
                     throw CopyError(message: "checksum mismatch (source \(expected), copy \(actual))")
                 }
@@ -233,6 +234,11 @@ enum FileCopier {
             try? fm.removeItem(at: tmp)
             throw error
         }
+    }
+
+    /// The hidden name a copy is written under until it has been checked.
+    static func tempURL(for dst: URL) -> URL {
+        dst.deletingLastPathComponent().appendingPathComponent(".\(dst.lastPathComponent).watchfolders-partial")
     }
 
     static func fileSize(_ url: URL) throws -> Int64 {
@@ -275,6 +281,41 @@ struct DestinationStatus: Equatable {
     var waiting: Int
 }
 
+/// How far through the current batch of copies a workflow is.
+/// `totalBytes` and `doneBytes` count work: every byte for every destination, twice with Verify on
+/// (once to copy, once to check). `dataDone` / `dataTotal` are the actual amounts of data.
+struct CopyProgress: Equatable {
+    var totalBytes: Int64 = 0
+    var doneBytes: Int64 = 0
+    var workPerByte: Int64 = 1
+    var fileCount = 0
+    var fileIndex = 0
+    var currentFile = ""
+    var started = Date()
+    /// The moment `doneBytes` was measured, so the speed doesn't depend on when the UI looks.
+    var measured = Date()
+
+    var dataTotal: Int64 { totalBytes / max(1, workPerByte) }
+    var dataDone: Int64 { doneBytes / max(1, workPerByte) }
+
+    var fraction: Double {
+        totalBytes > 0 ? min(1, max(0, Double(doneBytes) / Double(totalBytes))) : 0
+    }
+
+    /// Average speed so far in bytes per second (includes time spent verifying), nil until there's enough to go on.
+    var bytesPerSecond: Double? {
+        let elapsed = measured.timeIntervalSince(started)
+        guard elapsed >= 1.5, doneBytes > 0 else { return nil }
+        return Double(doneBytes) / elapsed
+    }
+
+    /// Seconds left at the average speed so far, nil while it's still being worked out.
+    var secondsRemaining: TimeInterval? {
+        guard let rate = bytesPerSecond, rate > 0 else { return nil }
+        return Double(max(0, totalBytes - doneBytes)) / rate
+    }
+}
+
 struct EngineSnapshot: Equatable {
     var status = "Starting…"
     var watchConnected = true
@@ -308,6 +349,9 @@ final class WatchEngine {
     let workflow: Workflow
     var onEvent: ((LogLevel, String) -> Void)?
     var onSnapshot: ((EngineSnapshot) -> Void)?
+    /// Copy progress, several times a second while copying; nil when a batch ends.
+    /// Called with a lock held, from the engine's queue or its progress timer, always in order.
+    var onProgress: ((CopyProgress?) -> Void)?
 
     private let stateURL: URL
     private let queue: DispatchQueue
@@ -335,6 +379,24 @@ final class WatchEngine {
         set { lock.lock(); _paused = newValue; lock.unlock() }
     }
     private var halted: Bool { cancelled || paused }
+
+    // Copy progress. The engine queue is busy while a file copies, so a separate timer
+    // reads how much of the hidden temp file has been written so far.
+    private let progressLock = NSLock()
+    private var progress: CopyProgress?
+    /// The file being copied: bytes written to its temp file, and bytes checksummed so far
+    /// (the source, unless already done for another drive, then the copy).
+    private struct InFlight {
+        let tmp: URL
+        let size: Int64
+        let hashTotal: Int64
+        var written: Int64 = 0
+        var hashed: Int64 = 0
+    }
+    private var inFlight: InFlight?
+    /// With Verify on, checking a copy takes about as long as making it, so each byte counts twice.
+    private var workPerByte: Int64 { workflow.verifyChecksum ? 2 : 1 }
+    private var progressTimer: DispatchSourceTimer?
 
     private var root: URL { URL(fileURLWithPath: workflow.watchFolder) }
 
@@ -448,20 +510,28 @@ final class WatchEngine {
             if pending[rel] == stamp { ready.append((rel, needs)) } else { pending[rel] = stamp }
         }
 
+        // Bytes still to write: each ready file once for every connected drive that needs it.
+        let total = ready.reduce(Int64(0)) { sum, item in
+            sum + current[item.0]!.size * workPerByte * Int64(item.1.filter { connected[$0] == true }.count)
+        }
+        if total > 0 { beginProgress(totalBytes: total, files: ready.count) }
+        defer { endProgress() }
+
         for (i, (rel, needs)) in ready.enumerated() {
             guard !halted else { return }
             publish("Copying \(i + 1) of \(ready.count): \(rel)", current: current)
+            updateProgress { $0.fileIndex = i + 1; $0.currentFile = rel }
             var hash: String?
             let source = root.appendingPathComponent(rel)
             let sourceHash: () throws -> String = {
                 if let hash { return hash }
-                let h = try Checksum.md5(source)
+                let h = try Checksum.md5(source, progress: { [weak self] in self?.addHashed($0) })
                 hash = h
                 return h
             }
             for dest in needs where connected[dest] == true {
                 guard !halted else { return }
-                sync(rel, stamp: current[rel]!, to: dest, sourceHash: sourceHash)
+                sync(rel, stamp: current[rel]!, to: dest, sourceHashed: hash != nil, sourceHash: sourceHash)
             }
         }
         publish(nil, current: current)
@@ -469,7 +539,8 @@ final class WatchEngine {
 
     // MARK: Syncing one file to one destination
 
-    private func sync(_ rel: String, stamp: FileStamp, to dest: String, sourceHash: () throws -> String) {
+    private func sync(_ rel: String, stamp: FileStamp, to dest: String, sourceHashed: Bool,
+                      sourceHash: () throws -> String) {
         let destRoot = URL(fileURLWithPath: dest)
         let destName = destRoot.lastPathComponent
         let record = state.synced[dest]?[rel]
@@ -480,6 +551,16 @@ final class WatchEngine {
 
         var replace = false
         var verb = "Copied"
+        var copied = false
+        // Whatever happens, this file's bytes for this drive are finished with: count them as done
+        // if they were written, otherwise take them out of the total.
+        defer {
+            setInFlight(nil)
+            updateProgress {
+                let work = stamp.size * workPerByte
+                if copied { $0.doneBytes += work } else { $0.totalBytes -= work }
+            }
+        }
         if let existing = FileStamp.of(target) {
             if existing.matches(stamp) {
                 // Already identical, e.g. a drive that was synced elsewhere.
@@ -515,7 +596,11 @@ final class WatchEngine {
         }
 
         do {
-            try FileCopier.copy(src, to: target, replace: replace, verify: workflow.verifyChecksum, sourceHash: sourceHash)
+            let hashTotal = workflow.verifyChecksum ? stamp.size * (sourceHashed ? 1 : 2) : 0
+            setInFlight(InFlight(tmp: FileCopier.tempURL(for: target), size: stamp.size, hashTotal: hashTotal))
+            try FileCopier.copy(src, to: target, replace: replace, verify: workflow.verifyChecksum,
+                                sourceHash: sourceHash, hashProgress: { [weak self] in self?.addHashed($0) })
+            copied = true
             let finalRel = String(target.path.dropFirst(destRoot.path.count + 1))
             remember(dest, rel, Record(source: stamp, dest: FileStamp.of(target),
                                        destRel: finalRel == rel ? nil : finalRel))
@@ -530,6 +615,75 @@ final class WatchEngine {
                 emit(.error, "Couldn't copy \(rel) → \(destName): \(error.localizedDescription). Will retry.")
             }
         }
+    }
+
+    // MARK: Progress
+
+    private func beginProgress(totalBytes: Int64, files: Int) {
+        progressLock.lock()
+        progress = CopyProgress(totalBytes: totalBytes, workPerByte: workPerByte, fileCount: files)
+        onProgress?(progress)
+        progressLock.unlock()
+
+        let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        t.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(100))
+        t.setEventHandler { [weak self] in self?.pollInFlight() }
+        progressTimer = t
+        t.resume()
+    }
+
+    private func endProgress() {
+        progressTimer?.cancel()
+        progressTimer = nil
+        progressLock.lock()
+        if progress != nil {
+            progress = nil
+            inFlight = nil
+            onProgress?(nil)
+        }
+        progressLock.unlock()
+    }
+
+    private func updateProgress(_ change: (inout CopyProgress) -> Void) {
+        progressLock.lock()
+        defer { progressLock.unlock() }
+        guard var p = progress else { return }
+        change(&p)
+        p.measured = Date()
+        progress = p
+        onProgress?(p)
+    }
+
+    private func setInFlight(_ file: InFlight?) {
+        progressLock.lock()
+        inFlight = file
+        progressLock.unlock()
+    }
+
+    private func addHashed(_ n: Int64) {
+        progressLock.lock()
+        inFlight?.hashed += n
+        progressLock.unlock()
+    }
+
+    /// Adds how much of the file being copied right now has been written to the finished bytes.
+    private func pollInFlight() {
+        progressLock.lock()
+        defer { progressLock.unlock() }
+        guard var p = progress else { return }
+        if var file = inFlight {
+            // Never goes backwards: once the checked copy is moved into place the temp file is gone.
+            let now = (try? FileCopier.fileSize(file.tmp)) ?? 0
+            file.written = min(file.size, max(file.written, now))
+            inFlight = file
+            var work = file.written
+            if file.hashTotal > 0 {
+                work += Int64(Double(file.size) * min(1, Double(file.hashed) / Double(file.hashTotal)))
+            }
+            p.doneBytes += min(work, file.size * workPerByte)
+        }
+        p.measured = Date()
+        onProgress?(p)
     }
 
     // MARK: Helpers

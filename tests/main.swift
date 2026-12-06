@@ -280,6 +280,40 @@ e8.paused = false
 ticks(e8)
 check(read(dest8.appendingPathComponent("p.mov")), "p", "copied after resume")
 
+// MARK: Progress
+
+let watch9 = folder("watch9")
+let dest9a = folder("dest9a")
+let dest9b = folder("dest9b")
+var w9 = Workflow()
+w9.watchFolder = watch9.path
+w9.destinations = [dest9a.path, dest9b.path]
+let e9 = makeEngine(w9)
+var updates: [CopyProgress?] = []
+e9.onProgress = { updates.append($0) }
+e9.tick()
+write(watch9.appendingPathComponent("one.mov"), "12345")
+write(watch9.appendingPathComponent("two.mov"), "1234567890")
+write(dest9b.appendingPathComponent("two.mov"), "1234567890", date: clock)  // already identical on B
+ticks(e9)
+let live = updates.compactMap { $0 }
+check(live.first?.totalBytes, 60, "total counts every file for every drive, twice when verifying")
+check(live.first?.dataTotal, 30, "data total")
+check(live.first?.fraction, 0, "starts at 0%")
+check(live.last?.totalBytes, 40, "identical file taken out of the total")
+check(live.last?.doneBytes, 40, "every byte counted when done")
+check(live.last?.dataDone, 20, "data done")
+check(live.last?.fraction, 1, "ends at 100%")
+check(live.last?.fileCount, 2, "file count")
+check(e9.currentSnapshot.conflicts.count, 0, "identical file is not a conflict")
+check(updates.last.map { $0 == nil }, true, "progress cleared when the batch ends")
+check(live.allSatisfy { $0.doneBytes <= $0.totalBytes }, true, "never over 100%")
+var p = CopyProgress(totalBytes: 100, doneBytes: 25)
+p.started = Date(timeIntervalSince1970: 0); p.measured = Date(timeIntervalSince1970: 10)
+check(p.secondsRemaining, 30, "time left from average speed")
+p.measured = Date(timeIntervalSince1970: 1)
+check(p.secondsRemaining, nil, "no estimate in the first moment")
+
 let hashFile = base.appendingPathComponent("hash.txt")
 write(hashFile, "hello")
 check(try! Checksum.md5(hashFile), "5d41402abc4b2a76b9719d911017c592", "md5")

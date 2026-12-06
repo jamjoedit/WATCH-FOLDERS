@@ -99,6 +99,8 @@ final class AppModel: ObservableObject {
     @Published var selection: UUID?
     @Published private(set) var running: Set<UUID> = []
     @Published private(set) var snapshots: [UUID: EngineSnapshot] = [:]
+    /// Copy progress for workflows that are copying right now.
+    @Published private(set) var progress: [UUID: CopyProgress] = [:]
     @Published var conflictSheetFor: UUID?
     @Published private(set) var paused: Set<UUID> = []
     @Published private(set) var volumes: [Volume] = []
@@ -230,6 +232,16 @@ final class AppModel: ObservableObject {
                 if !hadConflicts && !snap.conflicts.isEmpty { self.askAboutConflicts(id) }
             }
         }
+        // Main queue rather than a Task, so updates arrive in the order they were sent.
+        engine.onProgress = { p in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    let model = AppModel.shared
+                    guard model.running.contains(id) else { return }
+                    if model.progress[id] != p { model.progress[id] = p }
+                }
+            }
+        }
         engines[id] = engine
         running.insert(id)
         engine.start()
@@ -242,6 +254,7 @@ final class AppModel: ObservableObject {
         running.remove(id)
         paused.remove(id)
         snapshots[id] = nil
+        progress[id] = nil
         if conflictSheetFor == id { conflictSheetFor = nil }
         record(id, .info, "Stopped.")
         updateActivity()
@@ -842,6 +855,11 @@ struct ActivityLog: View {
             .padding(.horizontal, 14)
             .frame(height: 44)
             Divider()
+            if model.running.contains(workflowID) {
+                CopyProgressSection(progress: model.progress[workflowID],
+                                    paused: model.paused.contains(workflowID))
+                Divider()
+            }
             if entries.isEmpty {
                 Text("Nothing yet. Start the workflow to begin watching.")
                     .foregroundStyle(.secondary)
@@ -872,6 +890,81 @@ struct ActivityLog: View {
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
+    }
+}
+
+/// Top of the Activity panel: how far through the current copies the workflow is, and how long is left.
+struct CopyProgressSection: View {
+    let progress: CopyProgress?
+    let paused: Bool
+
+    private static let remaining: DateComponentsFormatter = {
+        let f = DateComponentsFormatter()
+        f.unitsStyle = .short
+        f.allowedUnits = [.hour, .minute, .second]
+        f.maximumUnitCount = 2
+        return f
+    }()
+
+    private static let clock: DateFormatter = {
+        let f = DateFormatter()
+        f.timeStyle = .short
+        return f
+    }()
+
+    private func bytes(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let p = progress {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("\(Int((p.fraction * 100).rounded(.down)))%")
+                        .font(.system(size: 26, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(timeLeft(p)).font(.callout.weight(.medium)).monospacedDigit()
+                        if let secs = p.secondsRemaining, !paused {
+                            Text("Done around " + Self.clock.string(from: p.measured.addingTimeInterval(secs)))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                ProgressView(value: p.fraction).tint(paused ? .yellow : .accentColor)
+                HStack {
+                    Text("File \(p.fileIndex) of \(p.fileCount)")
+                    Spacer()
+                    Text("\(bytes(p.dataDone)) of \(bytes(p.dataTotal))")
+                    if let rate = p.bytesPerSecond {
+                        Text("· \(bytes(Int64(rate) / max(1, p.workPerByte)))/s")
+                    }
+                }
+                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                if !p.currentFile.isEmpty {
+                    Text(p.currentFile)
+                        .font(.caption).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Image(systemName: paused ? "pause.circle" : "checkmark.circle")
+                        .foregroundStyle(paused ? Color.yellow : Color.green)
+                    Text(paused ? "Paused" : "Not copying right now")
+                        .foregroundStyle(.secondary)
+                }
+                .font(.callout)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.accentColor.opacity(0.06))
+    }
+
+    private func timeLeft(_ p: CopyProgress) -> String {
+        if paused { return "Pausing after this file" }
+        guard let secs = p.secondsRemaining else { return "Working out time left…" }
+        if secs < 1 { return "Finishing…" }
+        return (Self.remaining.string(from: max(1, secs.rounded())) ?? "") + " left"
     }
 }
 
