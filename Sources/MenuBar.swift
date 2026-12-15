@@ -10,6 +10,7 @@ struct MenuBarPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            UpdateBanner(outer: EdgeInsets(top: 0, leading: 14, bottom: 14, trailing: 14))
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -24,7 +25,10 @@ struct MenuBarPanel: View {
             footer
         }
         .frame(width: 380)
-        .onAppear { model.refreshVolumes() }
+        .onAppear {
+            model.refreshVolumes()
+            Updater.shared.checkIfStale()
+        }
     }
 
     private func openMainWindow() {

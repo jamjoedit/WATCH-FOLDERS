@@ -30,10 +30,22 @@ The icon changes with the state: a plain folder when nothing is running, a folde
 
 Settings are locked while a workflow runs. Stop it to edit.
 
+## Updates
+
+Watch Folders checks this repo's latest GitHub release at launch, once a day, and when the window or menu opens (at most hourly). **Watch Folders → Check for Updates…** checks straight away. When a newer version is out, **Install and Relaunch** appears in the main window and the menu bar. It downloads the release, checks that it's Watch Folders, a newer version, signed with Joe Jamieson's Developer ID and accepted by macOS (notarized), then swaps it in and relaunches. Workflows that were running start again on their own, and paused ones stay paused. If the app can't replace itself (run from the disk image, or from a folder it can't write to), **Download** opens the release in the browser instead.
+
+GitHub only answers installed copies if this repo is public; while it's private, they don't see updates.
+
+### Publishing a release
+
+1. Bump `CFBundleShortVersionString` (e.g. 1.2) and `CFBundleVersion` (+1) in `Info.plist`.
+2. `./build.sh dmg`. It signs with the Developer ID certificate, notarizes with the notarytool login saved as `watchfolders-notary`, and staples. The last lines must show `accepted` and `source=Notarized Developer ID`. If it says **NOT NOTARIZED**, don't publish: installed copies would refuse it. To save the login once: `xcrun notarytool store-credentials watchfolders-notary --apple-id <Apple ID> --team-id JB9DT624CU`.
+3. Commit, push, then `gh release create v1.2 .build/WatchFolders.dmg --title "Watch Folders 1.2" --notes "…"`. Not a draft or prerelease, a numeric tag, and the asset name ending in `.dmg`.
+
 Rebuild (this also runs the tests):
 
 ```bash
 ./build.sh
 ```
 
-The app is ad-hoc signed. The first time it reads Desktop, Documents, external or network drives, macOS asks for permission; after a rebuild it may ask again.
+It's signed with the Developer ID certificate when the keychain has one, ad hoc otherwise. The first time it reads Desktop, Documents, external or network drives, macOS asks for permission; after a rebuild it may ask again.

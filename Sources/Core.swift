@@ -525,7 +525,7 @@ final class WatchEngine {
             let source = root.appendingPathComponent(rel)
             let sourceHash: () throws -> String = {
                 if let hash { return hash }
-                let h = try Checksum.md5(source, progress: { [weak self] in self?.addHashed($0) })
+                let h = try Checksum.md5(source, progress: { self.addHashed($0) })
                 hash = h
                 return h
             }

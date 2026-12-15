@@ -318,4 +318,18 @@ let hashFile = base.appendingPathComponent("hash.txt")
 write(hashFile, "hello")
 check(try! Checksum.md5(hashFile), "5d41402abc4b2a76b9719d911017c592", "md5")
 
+// MARK: Updates
+
+check(Updater.isNewer("1.10", than: "1.9"), true, "1.10 newer than 1.9")
+check(Updater.isNewer("1.1", than: "1.1.0"), false, "1.1 equals 1.1.0")
+check(Updater.isNewer("1.1.1", than: "1.1"), true, "patch newer")
+check(Updater.isNewer("1.0", than: "1.1"), false, "older isn't newer")
+let releaseJSON = #"{"tag_name":"v1.2","html_url":"https://github.com/o/r/releases/tag/v1.2","assets":[{"name":"notes.txt","browser_download_url":"https://x/notes.txt"},{"name":"WatchFolders.dmg","browser_download_url":"https://x/WatchFolders.dmg"}]}"#
+let parsed = Updater.parse(Data(releaseJSON.utf8))
+check(parsed?.version, "1.2", "tag without v")
+check(parsed?.download.absoluteString, "https://x/WatchFolders.dmg", "dmg asset picked")
+let noDMG = Updater.parse(Data(#"{"tag_name":"1.3","html_url":"https://github.com/o/r/releases/tag/1.3","assets":[]}"#.utf8))
+check(noDMG?.download.absoluteString, "https://github.com/o/r/releases/tag/1.3", "release page when no dmg")
+check(Updater.parse(Data(#"{"message":"Not Found"}"#.utf8)) == nil, true, "404 body ignored")
+
 if failures == 0 { print("All tests passed") } else { print("\(failures) failure(s)"); exit(1) }

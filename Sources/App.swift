@@ -24,6 +24,9 @@ struct WatchFoldersApp: App {
         }
         .menuBarExtraStyle(.window)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { model.checkForUpdatesNow() }
+            }
             CommandGroup(replacing: .newItem) {
                 Button("New Workflow") { model.addWorkflow() }.keyboardShortcut("n")
                 Button("Duplicate Workflow") { model.duplicateSelected() }.keyboardShortcut("d")
@@ -51,6 +54,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Installing an update: the user already agreed, and running workflows start again after relaunch.
+        if MainActor.assumeIsolated({ Updater.shared.relaunching }) { return .terminateNow }
         let running = MainActor.assumeIsolated { AppModel.shared.running.count }
         guard running > 0 else { return .terminateNow }
         let alert = NSAlert()
@@ -132,6 +137,7 @@ final class AppModel: ObservableObject {
         if workflows.isEmpty { addWorkflow() }
         selection = workflows.first?.id
         for wf in workflows where wf.autoStart { start(wf.id) }
+        restoreAfterUpdate()
 
         // A drive was plugged in: check straight away instead of waiting for the next interval.
         let center = NSWorkspace.shared.notificationCenter
@@ -149,6 +155,62 @@ final class AppModel: ObservableObject {
         // Free space changes as files copy.
         volumeTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in
             Task { @MainActor in AppModel.shared.refreshVolumes() }
+        }
+        Updater.shared.start()
+    }
+
+    // MARK: Updates
+
+    /// Asks before installing if workflows are running: they stop while the app relaunches,
+    /// then start again (paused ones stay paused).
+    func installUpdate() {
+        let updater = Updater.shared
+        guard let version = updater.available?.version else { return }
+        if !running.isEmpty && updater.canInstall {
+            let copying = running.contains { snapshots[$0]?.status.hasPrefix("Copying") ?? false }
+            let alert = NSAlert()
+            alert.messageText = "Install Watch Folders \(version) and relaunch?"
+            alert.informativeText = "Running workflows stop for a few seconds while Watch Folders relaunches, then start again on their own."
+                + (copying ? " A copy in progress is started again from the beginning of that file." : "")
+            alert.addButton(withTitle: "Install and Relaunch")
+            alert.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        updater.install { [weak self] in self?.rememberForRelaunch() }
+    }
+
+    func checkForUpdatesNow() {
+        Task {
+            let reached = await Updater.shared.check()
+            if let release = Updater.shared.available {
+                alertMessage = "Watch Folders \(release.version) is available (you have \(Updater.current)). Use Install and Relaunch in the main window or the menu bar."
+            } else {
+                alertMessage = reached
+                    ? "Watch Folders \(Updater.current) is the latest version."
+                    : "Couldn't check for updates. Check your internet connection and try again."
+            }
+        }
+    }
+
+    private func rememberForRelaunch() {
+        let defaults = UserDefaults.standard
+        defaults.set(running.map(\.uuidString), forKey: "resumeAfterUpdate")
+        defaults.set(paused.map(\.uuidString), forKey: "pausedAfterUpdate")
+    }
+
+    private func restoreAfterUpdate() {
+        let defaults = UserDefaults.standard
+        let resume = (defaults.stringArray(forKey: "resumeAfterUpdate") ?? []).compactMap(UUID.init(uuidString:))
+        let pause = Set((defaults.stringArray(forKey: "pausedAfterUpdate") ?? []).compactMap(UUID.init(uuidString:)))
+        defaults.removeObject(forKey: "resumeAfterUpdate")
+        defaults.removeObject(forKey: "pausedAfterUpdate")
+        for id in resume {
+            start(id)
+            if pause.contains(id) { self.pause(id) }
+        }
+        if !resume.isEmpty, let any = resume.first {
+            record(any, .info, "Updated to Watch Folders \(Updater.current). Workflows that were running have started again.")
         }
     }
 
@@ -553,6 +615,8 @@ struct ContentView: View {
             }
             .navigationSplitViewColumnWidth(min: 220, ideal: 250)
             .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 0) {
+                UpdateBanner(outer: EdgeInsets(top: 10, leading: 10, bottom: 0, trailing: 10))
                 HStack(spacing: 8) {
                     Button { model.addWorkflow() } label: { Image(systemName: "plus") }
                         .help("New workflow")
@@ -565,6 +629,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(.borderless)
                 .padding(10)
+                }
             }
         } detail: {
             if let i = model.index(of: model.selection) {
@@ -584,6 +649,7 @@ struct ContentView: View {
                     .disabled(model.running.isEmpty)
             }
         }
+        .onAppear { Updater.shared.checkIfStale() }
         .sheet(isPresented: Binding(get: { model.conflictSheetFor != nil },
                                     set: { if !$0 { model.conflictSheetFor = nil } })) {
             if let id = model.conflictSheetFor {
@@ -1039,6 +1105,56 @@ struct ConflictSheet: View {
 }
 
 // MARK: - Small pieces
+
+/// "Update available" with Install and Relaunch (or Download when the app can't replace itself).
+/// Shows nothing when there's no update.
+struct UpdateBanner: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject private var updater = Updater.shared
+    /// Space around the banner, only taken up when it shows.
+    var outer = EdgeInsets()
+
+    var body: some View {
+        if let update = updater.available {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor)
+                    Text("Watch Folders \(update.version) is available").fontWeight(.medium)
+                    Spacer(minLength: 0)
+                }
+                HStack(spacing: 8) {
+                    if updater.canInstall {
+                        Button(updater.installing ? "Installing…" : "Install and Relaunch") { model.installUpdate() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(updater.installing)
+                    } else {
+                        // Run from the DMG or a folder it can't write to: the browser download instead.
+                        Button("Download") { updater.download() }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    if update.page != nil {
+                        Button("What's New") { updater.showReleaseNotes() }.buttonStyle(.borderless)
+                    }
+                    if updater.installing { ProgressView().controlSize(.small) }
+                }
+                if let problem = updater.installProblem {
+                    HStack(alignment: .top) {
+                        Text(problem).font(.caption).foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        Button("Download") { updater.download() }.controlSize(.small)
+                    }
+                }
+            }
+            .font(.callout)
+            .controlSize(.small)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.1)))
+            .padding(outer)
+        }
+    }
+}
 
 struct ActivityToggle: View {
     @AppStorage("showActivity") private var showActivity = true
